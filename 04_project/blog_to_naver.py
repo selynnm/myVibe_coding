@@ -1,6 +1,7 @@
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date as calendar_date
+from hashlib import file_digest
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,9 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 from urllib.parse import urlsplit
+from uuid import uuid4
+
+from blog_core.drafts import BlogDraft, ContentBlock, MediaAsset
 
 PHOTO_TYPES = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"}
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".mpeg", ".mpg"}
@@ -34,6 +38,40 @@ class Media:
 
 NOTE_FIELDS = ("언제", "어디서", "누가", "왜", "어떻게", "무엇을")
 BLOG_STYLES = ("개인 기록형", "정보 전달형")
+
+
+@dataclass
+class _DraftSource:
+    folder: Path
+    memos: list[dict[str, str]] = field(default_factory=list)
+    heading_counts: dict[Path, int] = field(default_factory=dict)
+
+
+def _resolve_source_file(folder, path):
+    if not path.is_relative_to(folder):
+        raise ValueError(f"소재 폴더 밖의 파일은 사용할 수 없습니다: {path.name}")
+    relative = path.relative_to(folder)
+    if ".." in relative.parts:
+        raise ValueError(f"소재 폴더 밖의 파일은 사용할 수 없습니다: {path.name}")
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise ValueError(f"파일 경로를 확인할 수 없습니다: {path.name} ({error})") from error
+    if not resolved.is_relative_to(folder):
+        raise ValueError(f"소재 폴더 밖의 파일은 사용할 수 없습니다: {path.name}")
+    return relative, resolved
+
+
+def _read_memo(path, *, source=None, allow_cp949=False):
+    if source is not None:
+        _, path = _resolve_source_file(source.folder, path)
+    newline = "" if source is not None else None
+    try:
+        return path.read_text(encoding="utf-8-sig", newline=newline)
+    except UnicodeDecodeError:
+        if not allow_cp949:
+            raise
+        return path.read_text(encoding="cp949", newline=newline)
 
 
 def read_notes(text):
@@ -129,22 +167,23 @@ def build_draft(fields, *, blog=False):
 
 
 def read_folder(folder, *, style=BLOG_STYLES[0], use_llm=False):
+    return _read_folder(folder, style=style, use_llm=use_llm)
+
+
+def _read_folder(folder, *, style, use_llm, source=None):
     if not folder.is_dir():
         raise ValueError("소재 폴더를 찾을 수 없습니다.")
     period = PERIOD_FOLDER.fullmatch(folder.name)
     if period:
         if style != BLOG_STYLES[0]:
             raise ValueError("기간 폴더는 개인 기록형으로 실행해 주세요.")
-        return read_period_folder(folder, period, use_llm=use_llm)
+        return _read_period_folder(folder, period, use_llm=use_llm, source=source)
     if DATE_FOLDER.fullmatch(folder.name):
-        return read_dated_folder(folder, style=style)
+        return _read_dated_folder(folder, style=style, source=source)
     note = folder / "메모.txt"
     if not note.is_file():
         raise ValueError("소재 폴더에 메모.txt를 넣어 주세요.")
-    try:
-        text = note.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        text = note.read_text(encoding="cp949")
+    text = _read_memo(note, source=source, allow_cp949=True)
     photos = sorted(
         (path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in PHOTO_TYPES),
         key=lambda path: path.name.casefold(),
@@ -152,10 +191,16 @@ def read_folder(folder, *, style=BLOG_STYLES[0], use_llm=False):
     if not 3 <= len(photos) <= 4:
         raise ValueError(f"소재 폴더에 사진을 3~4장 넣어 주세요. 현재 {len(photos)}장입니다.")
     title, lines = build_draft(read_notes(text))
+    if source is not None:
+        source.memos.append({"name": note.name, "type": "육하원칙형", "text": text})
     return title, lines, [Media(path, "") for path in photos]
 
 
 def read_period_folder(folder, period, *, use_llm=False):
+    return _read_period_folder(folder, period, use_llm=use_llm)
+
+
+def _read_period_folder(folder, period, *, use_llm, source=None):
     start_text, end_text = period.groups()
     start = calendar_date.fromisoformat(start_text)
     end = calendar_date.fromisoformat(start_text[:4] + end_text if len(end_text) == 4 else end_text)
@@ -176,7 +221,10 @@ def read_period_folder(folder, period, *, use_llm=False):
     memo = folder / "메모.txt"
     if not memo.is_file():
         raise ValueError("기간 폴더에 메모.txt가 없습니다.")
-    for number, raw_line in enumerate(memo.read_text(encoding="utf-8-sig").splitlines(), 1):
+    text = _read_memo(memo, source=source)
+    if source is not None:
+        source.memos.append({"name": memo.name, "type": "상세형", "text": text})
+    for number, raw_line in enumerate(text.splitlines(), 1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -199,6 +247,8 @@ def read_period_folder(folder, period, *, use_llm=False):
         lines = [period_heading] if previous is None else []
         if day != previous:
             lines.append(f"{day.month}월 {day.day}일")
+            if source is not None:
+                source.heading_counts[path] = len(lines)
             day_key = day.isoformat()
             if day_key in paragraphs:
                 lines.append(paragraphs[day_key])
@@ -364,6 +414,10 @@ def blog_paragraph(paragraph, style):
 
 
 def read_dated_folder(folder, *, style=BLOG_STYLES[0]):
+    return _read_dated_folder(folder, style=style)
+
+
+def _read_dated_folder(folder, *, style, source=None):
     try:
         calendar_date.fromisoformat(folder.name)
     except ValueError:
@@ -382,14 +436,18 @@ def read_dated_folder(folder, *, style=BLOG_STYLES[0]):
     for path in files:
         if path.suffix.lower() != ".txt":
             continue
-        try:
-            text = path.read_text(encoding="utf-8-sig")
-        except UnicodeDecodeError:
-            text = path.read_text(encoding="cp949")
+        text = _read_memo(path, source=source, allow_cp949=True)
         note_lines = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("[지도]")]
+        structured = bool(note_lines) and all(
+            ":" in line and line.split(":", 1)[0].strip() in NOTE_FIELDS for line in note_lines
+        )
+        if source is not None:
+            source.memos.append({
+                "name": path.name, "type": "육하원칙형" if structured else "자유형", "text": text,
+            })
         if not note_lines:
             continue
-        if all(":" in line and line.split(":", 1)[0].strip() in NOTE_FIELDS for line in note_lines):
+        if structured:
             note_title, paragraphs = build_draft(read_notes("\n".join(note_lines)), blog=True)
             if not lines and not captions:
                 title = note_title
@@ -417,25 +475,108 @@ def read_dated_folder(folder, *, style=BLOG_STYLES[0]):
     return title, [blog_paragraph(line, style) for line in lines], media
 
 
-def photo_sections(notes, media):
+def _photo_layout(notes, media):
     remaining = iter(notes)
     photo_number = 0
     pending = []
     for item in media:
         if item.video:
             if item.caption:
-                pending.append(item.caption)
-            pending.append(VIDEO_PLACEHOLDER)
+                pending.append(("caption", item.caption, item))
+            pending.append(("video_placeholder", VIDEO_PLACEHOLDER, item))
             continue
         photo_number += 1
         paragraph = item.caption or next(remaining, "")
-        yield "\n".join([*pending, paragraph] if paragraph else pending), item
-        pending = [MAP_PLACEHOLDER] if photo_number == 1 else []
+        if paragraph:
+            pending.append(("caption" if item.caption else "paragraph", paragraph, item))
+        yield pending, item
+        pending = [("map_placeholder", MAP_PLACEHOLDER, None)] if photo_number == 1 else []
     extra = [paragraph for paragraph in remaining if paragraph]
     if extra:
-        pending.append(" ".join(extra))
+        pending.append(("paragraph", " ".join(extra), None))
     if pending:
-        yield "\n".join(pending), None
+        yield pending, None
+
+
+def photo_sections(notes, media):
+    for parts, photo in _photo_layout(notes, media):
+        yield "\n".join(text for _, text, _ in parts), photo
+
+
+def build_draft_from_folder(folder: Path, *, style: str = BLOG_STYLES[0]) -> BlogDraft:
+    """소재 폴더를 읽어 외부 호출 없이 공통 초안을 만듭니다."""
+    folder = folder.resolve()
+    if not folder.is_dir():
+        raise ValueError("소재 폴더를 찾을 수 없습니다.")
+    period = PERIOD_FOLDER.fullmatch(folder.name)
+    dated = DATE_FOLDER.fullmatch(folder.name)
+    extensions = PHOTO_TYPES | VIDEO_TYPES if period or dated else PHOTO_TYPES
+    for path in folder.iterdir():
+        if path.suffix.lower() in extensions and (path.is_symlink() or path.is_junction()):
+            _resolve_source_file(folder, path)
+    source = _DraftSource(folder)
+    result = _read_folder(folder, style=style, use_llm=False, source=source)
+    writing_type = "기간형" if period else "날짜형" if dated else "일반형"
+    return _to_blog_draft(source, result, writing_type)
+
+
+def _to_blog_draft(source, result, writing_type):
+    title, notes, media = result
+    assets = {}
+    for index, item in enumerate(media, 1):
+        relative, resolved = _resolve_source_file(source.folder, item.path)
+        try:
+            with resolved.open("rb") as stream:
+                digest = file_digest(stream, "sha256").hexdigest()
+        except OSError as error:
+            raise ValueError(f"소재 파일을 읽을 수 없습니다: {item.path.name} ({error})") from error
+        taken_date = None
+        if writing_type == "기간형":
+            taken_date = calendar_date.fromisoformat(item.path.name[:8])
+        elif writing_type == "날짜형":
+            taken_date = calendar_date.fromisoformat(source.folder.name)
+        assets[item.path] = MediaAsset(
+            f"m{index}", "video" if item.video else "photo", relative.as_posix(), digest, taken_date,
+        )
+
+    blocks = []
+
+    def add_block(kind, text, item=None):
+        media_id = assets[item.path].media_id if item is not None else None
+        blocks.append(ContentBlock(f"b{len(blocks) + 1}", kind, text, media_id))
+
+    if writing_type == "일반형":
+        for line in notes:
+            if line.strip():
+                add_block("paragraph", line)
+        for item in media:
+            add_block("photo", item.caption, item)
+    else:
+        for parts, photo in _photo_layout(notes, media):
+            photo_caption = ""
+            for kind, text, item in parts:
+                if kind != "caption":
+                    add_block(kind, text, item if kind == "video_placeholder" else None)
+                elif item.path in source.heading_counts:
+                    count = source.heading_counts[item.path]
+                    lines = text.split("\n", count)
+                    for heading in lines[:count]:
+                        add_block("heading", heading)
+                    if len(lines) > count and lines[count].strip():
+                        add_block("paragraph", lines[count])
+                elif item == photo:
+                    photo_caption = text
+                else:
+                    add_block("paragraph", text)
+            if photo is not None:
+                add_block("photo", photo_caption, photo)
+
+    types = {memo["type"] for memo in source.memos}
+    memo_type = next(iter(types)) if len(types) == 1 else "혼합형"
+    memo = source.memos[0]["text"] if len(source.memos) == 1 else json.dumps(
+        {"format": "blog-memo-bundle", "version": 1, "files": source.memos}, ensure_ascii=False,
+    )
+    return BlogDraft(uuid4().hex, writing_type, memo_type, memo, title, tuple(blocks), tuple(assets.values()))
 
 
 def first_visible(locator):
