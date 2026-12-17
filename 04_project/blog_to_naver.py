@@ -279,7 +279,7 @@ def rewrite_daily_notes(daily_notes):
     try:
         with OpenAI(api_key=key.strip(), base_url="https://api.openai.com/v1", timeout=45, max_retries=0) as client:
             response = client.responses.create(
-                model=config.get("OPENAI_MODEL") or "gpt-5-mini",
+                model=config.get("OPENAI_MODEL") or "gpt-6-luna",
                 store=False,
                 max_output_tokens=8000,
                 instructions=(
